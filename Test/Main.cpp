@@ -15,6 +15,7 @@
 #include <map>
 #include <deque>
 #include "LicenceTests.h"
+#include "Promo3D.h"
 
 using APP = AutoPressProAudioProcessor;
 static constexpr double SR = 48000.0;
@@ -845,9 +846,63 @@ static void snapshots (const juce::File& outDir, const Buf& drums)
     snap ("licence-9-saved-upgrade-settings.png", hz::LicenceInfo::trialExpired, nullptr, upgradeSettings);
 }
 
+// ── 3D promo take (Blender): the page demo's storyboard, every change a real press ──
+//   AutoPressProTest promo3d <outdir> <loop.wav> <bpm>
+// CLEAN to start; LEARN listens for two bars and sets itself; PUNCH; then two bars of tail for the end card.
+static int promo3dTake (char** argv)
+{
+    const juce::File od { juce::String (argv[2]) };
+    double rate = 44100.0;
+    auto loop = promo3d::load (juce::File (juce::String (argv[3])), rate);
+    const double bpm = juce::String (argv[4]).getDoubleValue();
+    if (loop.getNumSamples() == 0) return 1;
+    const double bar = 240.0 / bpm;
+    const double t0 = bar;                      // the take starts on bar 2 of the DAW loop (2 bars): LEARN waits for the loop start
+    const double punchAt = t0 + 3.0 * bar - 0.02, seconds = punchAt + 5.0 * bar;
+    juce::AudioBuffer<float> input;
+    {   // the loop from its last beat on
+        auto full = promo3d::loopTo (loop, (int) std::ceil ((seconds + 3.0 * bar) * rate));
+        const int off = (int) std::llround ((2.0 * bar - t0) * rate);
+        const int n = (int) std::ceil ((seconds + 1.0) * rate);
+        input.setSize (2, n);
+        for (int c = 0; c < 2; ++c) input.copyFrom (c, 0, full, c, off, n);
+    }
+
+    auto p = std::make_unique<APP>();
+    { hz::LicenceInfo li; li.kind = hz::LicenceInfo::pro; p->setLicenceInfo (li); }
+    promo3d::Head head; head.bpm = bpm; head.looping = true; head.loopStart = 0.0; head.loopEnd = 8.0;
+    p->setPlayHead (&head);
+    p->setRateAndBufferSizeDetails (rate, BS); p->prepareToPlay (rate, BS);
+    setParam (*p, "type", (float) ap::clean);
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+    auto* e = dynamic_cast<AutoPressProAudioProcessorEditor*> (ed.get());
+
+    promo3d::Job job;
+    job.proc = p.get(); job.editor = ed.get(); job.input = &input; job.sr = rate; job.block = BS; job.bpm = bpm;
+    job.seconds = seconds; job.stopAt = punchAt + 3.0 * bar;
+    job.accent = juce::Colour (0xff00d4ff);
+    job.outDir = od;
+    job.tick = [e] { e->timerCallback(); };
+    auto* learnKey = promo3d::find (*ed, "LEARN");
+    auto* punchKey = promo3d::find (*ed, "PUNCH");
+    if (learnKey == nullptr || punchKey == nullptr) { std::printf ("promo3d: LEARN / PUNCH not found\n"); return 1; }
+    job.events.push_back ({ 0.0, nullptr, 0, 0, "It listens to two bars and sets itself." });
+    job.events.push_back ({ t0 - 0.75, learnKey });
+    job.events.push_back ({ punchAt, punchKey, 0, 0, "PUNCH. The drums hit harder." });
+    job.events.push_back ({ punchAt + 2.0 * bar, nullptr, 0, 0, "Gain reduction, live in the scope." });
+    job.atBlock = [&] (juce::int64 pos)
+    {
+        head.ppq = std::fmod ((double) pos / rate * bpm / 60.0 + 4.0, 8.0);
+        head.samples = pos;
+        for (int i = 0; i < 500 && p->getPhase() == APP::analysing; ++i) juce::Thread::sleep (2);
+    };
+    return promo3d::run (job) ? 0 : 1;
+}
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
+    if (argc > 4 && juce::String (argv[1]) == "promo3d") return promo3dTake (argv);
     if (argc > 3 && juce::String (argv[1]) == "render")
     {
         // AutoPressProTest render <outdir> file.wav ... : learn on each file (Pro), then render every type on AUTO.
